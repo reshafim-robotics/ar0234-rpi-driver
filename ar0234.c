@@ -14,8 +14,8 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
-#include <linux/of.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 
 #include <media/v4l2-cci.h>
@@ -79,12 +79,13 @@ MODULE_PARM_DESC(trigger_mode,
 #define AR0234_REG_MIPI_TIMING_4 CCI_REG16(0x31BC)
 #define AR0234_REG_COMPANDING CCI_REG16(0x31D0)
 #define AR0234_REG_PIX_DEF_ID CCI_REG16(0x31E0)
+#define AR0234_REG_CUSTOMER_REV CCI_REG16(0x31FE)
 #define AR0234_REG_LED_FLASH_CONTROL CCI_REG16(0x3270)
 #define AR0234_REG_MIPI_CNTRL CCI_REG16(0x3354)
 
-/* Chip ID */
+/* Chip ID and sensor type */
 #define AR0234_CHIP_ID 0x0A56
-#define AR0234_CHIP_ID_MONO 0x1A56
+#define AR0234_CUSTOMER_REV_CFA_MONO BIT(5)
 
 /* Sensor frequencies */
 #define AR0234_FREQ_EXTCLK 24000000
@@ -106,12 +107,16 @@ MODULE_PARM_DESC(trigger_mode,
 
 /* AR0234_REG_RESET Bits */
 #define AR0234_RESET_DEFAULT 0x2058
+#define AR0234_RESET_INIT BIT(0)
 #define AR0234_RESET_STREAM BIT(2)
 #define AR0234_RESET_GPI_EN BIT(8)
 #define AR0234_RESET_FORCED_PLL_ON BIT(11)
 
 /* AR0234_REG_GRR_CONTROL1 Bits */
 #define AR0234_GRR_SLAVE_SH_SYNC BIT(8)
+
+/* AR0234_REG_SERIAL_FORMAT Bits */
+#define AR0234_SERIAL_FORMAT_MIPI 0x0200
 
 /* AR0234_REG_LED_FLASH_CONTROL Bits */
 #define AR0234_FLASH_ENABLE BIT(8)
@@ -144,10 +149,6 @@ MODULE_PARM_DESC(trigger_mode,
 #define AR0234_TEST_PATTERN_COLOR_BARS 2
 #define AR0234_TEST_PATTERN_FADE_TO_GREY 3
 #define AR0234_TEST_PATTERN_WALKING_1S 256
-
-/* Trigger modes */
-#define AR0234_TRIGGER_MODE_OFF 0
-#define AR0234_TRIGGER_MODE_SLAVE_SYNC 2
 
 #define AR0234_NATIVE_WIDTH 1940U
 #define AR0234_NATIVE_HEIGHT 1220U
@@ -185,9 +186,11 @@ struct ar0234_reg_sequence {
 	const struct cci_reg_sequence *regs;
 };
 
-enum ar0234_lane_count_id {
-	AR0234_LANE_COUNT_ID_2LANE = 0,
-	AR0234_LANE_COUNT_ID_4LANE,
+enum ar0234_trigger_mode_id {
+	AR0234_TRIGGER_MODE_OFF,
+	AR0234_TRIGGER_MODE_EXTERNAL,
+	AR0234_TRIGGER_MODE_SYNC_SINK,
+	AR0234_NUM_TRIGGER_MODES,
 };
 
 /* Sensor mode: resolution, crop and register sequence */
@@ -264,7 +267,6 @@ static const struct cci_reg_sequence common_init[] = {
 	{ CCI_REG16(0x3F50), 0x0B81 },
 	{ CCI_REG16(0x3ED2), 0xFA96 },
 	{ AR0234_REG_DELTA_DK_CONTROL, 0x824F },
-	{ CCI_REG16(0x3ECC), 0x0C42 },
 	{ CCI_REG16(0x3ECC), 0x0C42 },
 	{ CCI_REG16(0x30F0), 0x2283 },
 	{ AR0234_REG_AE_LUMA_TARGET, 0x5000 },
@@ -440,18 +442,12 @@ static const struct ar0234_pll_config ar0234_pll_configs[] = {
 	},
 };
 
-/* Pixel clock frequencies are based on lane count */
-static const u32 ar0234_freq_pixclk[] = {
-	[AR0234_LANE_COUNT_ID_2LANE] = AR0234_FREQ_PIXCLK_45MHZ,
-	[AR0234_LANE_COUNT_ID_4LANE] = AR0234_FREQ_PIXCLK_90MHZ,
-};
-
 struct ar0234_hw_config {
 	struct clk *extclk;
 	struct regulator_bulk_data supplies[AR0234_NUM_SUPPLIES];
 	struct gpio_desc *gpio_reset;
 	unsigned int num_data_lanes;
-	enum ar0234_lane_count_id lane_count_id;
+	unsigned int pixel_rate;
 	int trigger_mode;
 	bool flash_enable;
 	s8 flash_delay;
@@ -467,7 +463,7 @@ struct ar0234 {
 	struct v4l2_subdev sd;
 	struct media_pad pad[NUM_PADS];
 
-	bool monochrome;
+	bool mono;
 
 	struct v4l2_ctrl_handler ctrl_handler;
 	/* V4L2 Controls */
@@ -489,7 +485,7 @@ static u32 ar0234_get_format_code(struct ar0234 *ar0234)
 {
 	u32 code;
 
-	if (ar0234->monochrome)
+	if (ar0234->mono)
 		code = ar0234->pll_config->fmt_codes.mono;
 	else
 		code = ar0234->pll_config->fmt_codes.bayer;
@@ -528,8 +524,7 @@ static int ar0234_set_analog_gain(struct ar0234 *ar0234, u8 analog_gain)
 	 * 0x30BA register value lookup based on PIXCLK frequency
 	 * and analog gain level.
 	 */
-	if (ar0234_freq_pixclk[ar0234->hw_config.lane_count_id] ==
-	    AR0234_FREQ_PIXCLK_45MHZ) {
+	if (ar0234->hw_config.pixel_rate == AR0234_FREQ_PIXCLK_45MHZ) {
 		if (analog_gain < 0x36)
 			mfr_30ba_val = AR0234_MFR_30BA_GAIN_BITS(6);
 		else
@@ -547,15 +542,16 @@ static int ar0234_set_analog_gain(struct ar0234 *ar0234, u8 analog_gain)
 	if (ar0234->mfr_30ba != mfr_30ba_val) {
 		ret = cci_write(ar0234->regmap,
 				AR0234_REG_GROUPED_PARAMETER_HOLD, true, NULL);
-		ret = cci_write(ar0234->regmap, AR0234_REG_MFR_30BA,
-				mfr_30ba_val, &ret);
-		ret = cci_write(ar0234->regmap, AR0234_REG_ANALOG_GAIN,
-				analog_gain, &ret);
-		ret = cci_write(ar0234->regmap,
-				AR0234_REG_GROUPED_PARAMETER_HOLD, false, &ret);
+		cci_write(ar0234->regmap, AR0234_REG_MFR_30BA, mfr_30ba_val,
+			  &ret);
+		cci_write(ar0234->regmap, AR0234_REG_ANALOG_GAIN, analog_gain,
+			  &ret);
+		cci_write(ar0234->regmap, AR0234_REG_GROUPED_PARAMETER_HOLD,
+			  false, &ret);
 
 		/* Update cached value */
-		ar0234->mfr_30ba = mfr_30ba_val;
+		if (!ret)
+			ar0234->mfr_30ba = mfr_30ba_val;
 	} else {
 		ret = cci_write(ar0234->regmap, AR0234_REG_ANALOG_GAIN,
 				analog_gain, NULL);
@@ -568,7 +564,6 @@ static int ar0234_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct ar0234 *ar0234 =
 		container_of(ctrl->handler, struct ar0234, ctrl_handler);
-	struct i2c_client *client = v4l2_get_subdevdata(&ar0234->sd);
 	struct v4l2_subdev_state *state;
 	const struct ar0234_mode *mode;
 	int ret = 0;
@@ -583,7 +578,7 @@ static int ar0234_set_ctrl(struct v4l2_ctrl *ctrl)
 	 * Applying V4L2 control value only happens
 	 * when power is up for streaming
 	 */
-	if (pm_runtime_get_if_in_use(&client->dev) == 0)
+	if (pm_runtime_get_if_in_use(ar0234->dev) == 0)
 		return 0;
 
 	switch (ctrl->id) {
@@ -633,15 +628,14 @@ static int ar0234_set_ctrl(struct v4l2_ctrl *ctrl)
 		/* Read only, line length is set with mode registers. */
 		break;
 	default:
-		dev_info(&client->dev,
-			 "ctrl(id:0x%x,val:0x%x) is not handled\n", ctrl->id,
-			 ctrl->val);
+		dev_info(ar0234->dev, "ctrl(id:0x%x,val:0x%x) is not handled\n",
+			 ctrl->id, ctrl->val);
 		ret = -EINVAL;
 		break;
 	}
 
-	pm_runtime_mark_last_busy(&client->dev);
-	pm_runtime_put_autosuspend(&client->dev);
+	pm_runtime_mark_last_busy(ar0234->dev);
+	pm_runtime_put_autosuspend(ar0234->dev);
 
 	return ret;
 }
@@ -825,13 +819,12 @@ static int ar0234_soft_reset(struct ar0234 *ar0234)
 {
 	int ret;
 
-	/* 20ms */
-	usleep_range(20000, 21000);
+	msleep(20);
 
-	ret = cci_write(ar0234->regmap, AR0234_REG_RESET, 0x0001, NULL);
+	ret = cci_write(ar0234->regmap, AR0234_REG_RESET, AR0234_RESET_INIT,
+			NULL);
 
-	/* 200ms */
-	usleep_range(200000, 201000);
+	msleep(200);
 
 	return cci_write(ar0234->regmap, AR0234_REG_RESET, AR0234_RESET_DEFAULT,
 			 &ret);
@@ -849,8 +842,7 @@ static int ar0234_pixclk_config(struct ar0234 *ar0234)
 {
 	int ret = 0;
 
-	if (ar0234_freq_pixclk[ar0234->hw_config.lane_count_id] ==
-	    AR0234_FREQ_PIXCLK_45MHZ) {
+	if (ar0234->hw_config.pixel_rate == AR0234_FREQ_PIXCLK_45MHZ) {
 		ret = cci_multi_reg_write(ar0234->regmap,
 					  pixclk_45mhz_mfr_settings,
 					  ARRAY_SIZE(pixclk_45mhz_mfr_settings),
@@ -892,7 +884,7 @@ static int ar0234_stream_on(struct ar0234 *ar0234)
 		u16 reset_val = AR0234_RESET_DEFAULT | AR0234_RESET_GPI_EN |
 				AR0234_RESET_FORCED_PLL_ON;
 
-		if (tm == AR0234_TRIGGER_MODE_SLAVE_SYNC) {
+		if (tm == AR0234_TRIGGER_MODE_SYNC_SINK) {
 			reset_val |= AR0234_RESET_STREAM;
 			ret = cci_write(ar0234->regmap, AR0234_REG_GRR_CONTROL1,
 					AR0234_GRR_SLAVE_SH_SYNC, NULL);
@@ -924,7 +916,7 @@ static int ar0234_enable_streams(struct v4l2_subdev *sd,
 	/* Reset */
 	ret = ar0234_soft_reset(ar0234);
 	if (ret < 0) {
-		dev_err(dev, "%s failed to reset\n", __func__);
+		dev_err(dev, "failed to reset\n");
 		goto err_rpm_put;
 	}
 
@@ -932,16 +924,17 @@ static int ar0234_enable_streams(struct v4l2_subdev *sd,
 	ret = ar0234_reg_seq_write(ar0234->regmap,
 				   &ar0234->pll_config->regs_pll);
 	if (ret < 0) {
-		dev_err(dev, "%s failed to configure pll/mipi settings\n",
-			__func__);
+		dev_err(dev, "failed to configure pll/mipi settings\n");
 		goto err_rpm_put;
 	}
 
 	/* Configure lane count */
 	ret = cci_write(ar0234->regmap, AR0234_REG_SERIAL_FORMAT,
-			(0x0200 | ar0234->hw_config.num_data_lanes), NULL);
+			(AR0234_SERIAL_FORMAT_MIPI |
+			 ar0234->hw_config.num_data_lanes),
+			NULL);
 	if (ret < 0) {
-		dev_err(dev, "%s failed to configure lane count\n", __func__);
+		dev_err(dev, "failed to configure lane count\n");
 		goto err_rpm_put;
 	}
 
@@ -949,15 +942,14 @@ static int ar0234_enable_streams(struct v4l2_subdev *sd,
 	ret = cci_multi_reg_write(ar0234->regmap, common_init,
 				  ARRAY_SIZE(common_init), NULL);
 	if (ret < 0) {
-		dev_err(dev, "%s failed to set common settings\n", __func__);
+		dev_err(dev, "failed to set common settings\n");
 		goto err_rpm_put;
 	}
 
 	/* Configure recommended pixclk settings */
 	ret = ar0234_pixclk_config(ar0234);
 	if (ret < 0) {
-		dev_err(dev, "%s failed to apply recommended pixclk settings\n",
-			__func__);
+		dev_err(dev, "failed to apply recommended pixclk settings\n");
 		goto err_rpm_put;
 	}
 
@@ -965,7 +957,7 @@ static int ar0234_enable_streams(struct v4l2_subdev *sd,
 	mode = ar0234_state_get_mode(state);
 	ret = ar0234_reg_seq_write(ar0234->regmap, &mode->reg_sequence);
 	if (ret < 0) {
-		dev_err(dev, "%s failed to set frame format\n", __func__);
+		dev_err(dev, "failed to set frame format\n");
 		goto err_rpm_put;
 	}
 
@@ -977,8 +969,7 @@ static int ar0234_enable_streams(struct v4l2_subdev *sd,
 		ret = cci_write(ar0234->regmap, AR0234_REG_LED_FLASH_CONTROL,
 				flash_val, NULL);
 		if (ret < 0) {
-			dev_err(dev, "%s failed to configure flash\n",
-				__func__);
+			dev_err(dev, "failed to configure flash\n");
 			goto err_rpm_put;
 		}
 	}
@@ -1020,7 +1011,7 @@ static int ar0234_disable_streams(struct v4l2_subdev *sd,
 	ret = cci_write(ar0234->regmap, AR0234_REG_RESET, AR0234_RESET_DEFAULT,
 			NULL);
 	if (ret < 0)
-		dev_err(dev, "%s failed to stop streaming\n", __func__);
+		dev_err(dev, "failed to stop streaming\n");
 
 	__v4l2_ctrl_grab(ar0234->vflip, false);
 	__v4l2_ctrl_grab(ar0234->hflip, false);
@@ -1034,21 +1025,20 @@ static int ar0234_disable_streams(struct v4l2_subdev *sd,
 /* Power/clock management functions */
 static int ar0234_power_on(struct device *dev)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ar0234 *ar0234 = to_ar0234(sd);
 	int ret;
 
 	ret = regulator_bulk_enable(AR0234_NUM_SUPPLIES,
 				    ar0234->hw_config.supplies);
 	if (ret) {
-		dev_err(dev, "%s: failed to enable regulators\n", __func__);
+		dev_err(dev, "failed to enable regulators\n");
 		return ret;
 	}
 
 	ret = clk_prepare_enable(ar0234->hw_config.extclk);
 	if (ret) {
-		dev_err(dev, "%s: failed to enable clock\n", __func__);
+		dev_err(dev, "failed to enable clock\n");
 		goto reg_off;
 	}
 
@@ -1066,8 +1056,7 @@ reg_off:
 
 static int ar0234_power_off(struct device *dev)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ar0234 *ar0234 = to_ar0234(sd);
 
 	gpiod_set_value_cansleep(ar0234->hw_config.gpio_reset, 0);
@@ -1077,24 +1066,28 @@ static int ar0234_power_off(struct device *dev)
 	return 0;
 }
 
-/* Verify chip ID */
 static int ar0234_identify_module(struct ar0234 *ar0234)
 {
-	int ret;
+	struct device *dev = ar0234->dev;
 	u64 reg_val;
+	int ret;
 
 	ret = cci_read(ar0234->regmap, AR0234_REG_CHIP_ID, &reg_val, NULL);
-	if (ret < 0)
-		return dev_err_probe(ar0234->dev, ret,
-				     "failed to read chip id\n");
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to read chip id\n");
 
-	if (reg_val == AR0234_CHIP_ID_MONO)
-		ar0234->monochrome = true;
-	else if (reg_val != AR0234_CHIP_ID)
-		return dev_err_probe(ar0234->dev, -EIO,
-				     "Invalid chip id: 0x%x\n", (u16)reg_val);
+	if ((u16)reg_val != AR0234_CHIP_ID)
+		return dev_err_probe(dev, -EIO, "unknown chip id: 0x%x\n",
+				     (u16)reg_val);
 
-	dev_info(ar0234->dev, "Success reading chip id: 0x%x\n", (u16)reg_val);
+	ret = cci_read(ar0234->regmap, AR0234_REG_CUSTOMER_REV, &reg_val, NULL);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to read customer rev\n");
+
+	ar0234->mono = reg_val & AR0234_CUSTOMER_REV_CFA_MONO;
+
+	dev_info(dev, "chip id: 0x%x, type: %s\n", AR0234_CHIP_ID,
+		 ar0234->mono ? "mono" : "color");
 
 	return ret;
 }
@@ -1153,7 +1146,6 @@ static const struct v4l2_subdev_internal_ops ar0234_internal_ops = {
 /* Initialize control handlers */
 static int ar0234_init_controls(struct ar0234 *ar0234)
 {
-	struct i2c_client *client = v4l2_get_subdevdata(&ar0234->sd);
 	const struct ar0234_mode *mode = &ar0234_modes[0];
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
@@ -1168,7 +1160,7 @@ static int ar0234_init_controls(struct ar0234 *ar0234)
 		return ret;
 
 	/* By default, PIXEL_RATE is read only */
-	pixel_rate = ar0234_freq_pixclk[ar0234->hw_config.lane_count_id];
+	pixel_rate = ar0234->hw_config.pixel_rate;
 	ctrl = v4l2_ctrl_new_std(ctrl_hdlr, &ar0234_ctrl_ops,
 				 V4L2_CID_PIXEL_RATE, pixel_rate, pixel_rate, 1,
 				 pixel_rate);
@@ -1236,15 +1228,14 @@ static int ar0234_init_controls(struct ar0234 *ar0234)
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
-	ret = v4l2_fwnode_device_parse(&client->dev, &props);
+	ret = v4l2_fwnode_device_parse(ar0234->dev, &props);
 	if (!ret)
 		v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &ar0234_ctrl_ops,
 						&props);
 
 	if (ctrl_hdlr->error) {
 		ret = ctrl_hdlr->error;
-		dev_err(&client->dev, "%s control init failed (%d)\n", __func__,
-			ret);
+		dev_err_probe(ar0234->dev, ret, "failed to init controls\n");
 		goto error;
 	}
 
@@ -1286,6 +1277,9 @@ static int ar0234_parse_hw_config(struct ar0234 *ar0234)
 	/* Get optional reset pin */
 	hw_config->gpio_reset =
 		devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(hw_config->gpio_reset))
+		return dev_err_probe(dev, PTR_ERR(hw_config->gpio_reset),
+				     "failed to get reset gpio\n");
 
 	/* Get input clock (extclk) */
 	hw_config->extclk = devm_clk_get(dev, "extclk");
@@ -1305,10 +1299,10 @@ static int ar0234_parse_hw_config(struct ar0234 *ar0234)
 	/* Check the number of MIPI CSI2 data lanes */
 	switch (ep_cfg.bus.mipi_csi2.num_data_lanes) {
 	case 2:
-		hw_config->lane_count_id = AR0234_LANE_COUNT_ID_2LANE;
+		hw_config->pixel_rate = AR0234_FREQ_PIXCLK_45MHZ;
 		break;
 	case 4:
-		hw_config->lane_count_id = AR0234_LANE_COUNT_ID_4LANE;
+		hw_config->pixel_rate = AR0234_FREQ_PIXCLK_90MHZ;
 		break;
 	default:
 		ret = dev_err_probe(dev, -EINVAL,
@@ -1349,16 +1343,23 @@ static int ar0234_parse_hw_config(struct ar0234 *ar0234)
 
 	ar0234->pll_config = &ar0234_pll_configs[i];
 
-	ret = of_property_read_u32(dev->of_node, "trigger-mode", &tm);
-	ar0234->hw_config.trigger_mode = (ret == 0) ? tm : -1;
+	hw_config->trigger_mode = -1;
+	if (!device_property_read_u32(dev, "trigger-mode", &tm)) {
+		if (tm >= AR0234_NUM_TRIGGER_MODES) {
+			ret = dev_err_probe(dev, -EINVAL,
+					    "invalid trigger-mode %u\n", tm);
+			goto error_out;
+		}
+		hw_config->trigger_mode = tm;
+	}
 
-	hw_config->flash_enable = of_property_read_bool(dev->of_node, "flash");
+	hw_config->flash_enable = device_property_read_bool(dev, "flash");
 
 	if (hw_config->flash_enable) {
 		u32 lead = 0, lag = 0;
 
-		of_property_read_u32(dev->of_node, "flash-lead", &lead);
-		of_property_read_u32(dev->of_node, "flash-lag", &lag);
+		device_property_read_u32(dev, "flash-lead", &lead);
+		device_property_read_u32(dev, "flash-lag", &lag);
 
 		if (lead)
 			hw_config->flash_delay = -(s8)lead;
@@ -1404,7 +1405,8 @@ static int ar0234_probe(struct i2c_client *client)
 	ar0234->regmap =
 		devm_cci_regmap_init_i2c(client, AR0234_REG_ADDRESS_BITS);
 	if (IS_ERR(ar0234->regmap))
-		return PTR_ERR(ar0234->regmap);
+		return dev_err_probe(ar0234->dev, PTR_ERR(ar0234->regmap),
+				     "failed to initialize CCI\n");
 
 	/*
 	 * Enable power management. The driver supports runtime PM, but needs to
@@ -1414,12 +1416,6 @@ static int ar0234_probe(struct i2c_client *client)
 	ret = ar0234_power_on(ar0234->dev);
 	if (ret)
 		return ret;
-
-	pm_runtime_set_active(ar0234->dev);
-	pm_runtime_get_noresume(ar0234->dev);
-	pm_runtime_enable(ar0234->dev);
-	pm_runtime_set_autosuspend_delay(ar0234->dev, 1000);
-	pm_runtime_use_autosuspend(ar0234->dev);
 
 	ret = ar0234_identify_module(ar0234);
 	if (ret)
@@ -1441,9 +1437,15 @@ static int ar0234_probe(struct i2c_client *client)
 		goto error_power_off;
 	usleep_range(100, 110);
 
+	pm_runtime_set_active(ar0234->dev);
+	pm_runtime_get_noresume(ar0234->dev);
+	pm_runtime_enable(ar0234->dev);
+	pm_runtime_set_autosuspend_delay(ar0234->dev, 1000);
+	pm_runtime_use_autosuspend(ar0234->dev);
+
 	ret = ar0234_init_controls(ar0234);
 	if (ret)
-		goto error_power_off;
+		goto error_pm;
 
 	/* Initialize subdev */
 	ar0234->sd.internal_ops = &ar0234_internal_ops;
@@ -1457,29 +1459,28 @@ static int ar0234_probe(struct i2c_client *client)
 
 	ret = media_entity_pads_init(&ar0234->sd.entity, NUM_PADS, ar0234->pad);
 	if (ret) {
-		dev_err(ar0234->dev, "failed to init entity pads: %d\n", ret);
+		dev_err_probe(ar0234->dev, ret, "failed to init entity pads\n");
 		goto error_handler_free;
 	}
 
 	ar0234->sd.state_lock = ar0234->ctrl_handler.lock;
 	ret = v4l2_subdev_init_finalize(&ar0234->sd);
 	if (ret) {
-		dev_err(ar0234->dev, "failed to finalize subdev init: %d\n",
-			ret);
+		dev_err_probe(ar0234->dev, ret,
+			      "failed to finalize subdev init\n");
 		goto error_media_entity;
 	}
 
 	ret = v4l2_async_register_subdev_sensor(&ar0234->sd);
 	if (ret < 0) {
-		dev_err(ar0234->dev,
-			"failed to register sensor sub-device: %d\n", ret);
+		dev_err_probe(ar0234->dev, ret,
+			      "failed to register sensor sub-device\n");
 		goto error_subdev_cleanup;
 	}
 
 	/*
-	 * Finally, enable autosuspend and decrease the usage count. The device
-	 * will get suspended after the autosuspend delay, turning the power
-	 * off.
+	 * Decrease PM usage count. Device will get suspended after autosuspend
+	 * delay, turning power off.
 	 */
 	pm_runtime_mark_last_busy(ar0234->dev);
 	pm_runtime_put_autosuspend(ar0234->dev);
@@ -1495,9 +1496,12 @@ error_media_entity:
 error_handler_free:
 	ar0234_free_controls(ar0234);
 
-error_power_off:
+error_pm:
 	pm_runtime_disable(ar0234->dev);
 	pm_runtime_put_noidle(ar0234->dev);
+	pm_runtime_set_suspended(ar0234->dev);
+
+error_power_off:
 	ar0234_power_off(ar0234->dev);
 
 	return ret;
@@ -1513,10 +1517,10 @@ static void ar0234_remove(struct i2c_client *client)
 	media_entity_cleanup(&sd->entity);
 	ar0234_free_controls(ar0234);
 
-	pm_runtime_disable(&client->dev);
-	if (!pm_runtime_status_suspended(&client->dev))
-		ar0234_power_off(&client->dev);
-	pm_runtime_set_suspended(&client->dev);
+	pm_runtime_disable(ar0234->dev);
+	if (!pm_runtime_status_suspended(ar0234->dev))
+		ar0234_power_off(ar0234->dev);
+	pm_runtime_set_suspended(ar0234->dev);
 }
 
 static const struct of_device_id ar0234_dt_ids[] = {

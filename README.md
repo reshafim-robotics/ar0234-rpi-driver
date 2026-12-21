@@ -9,6 +9,7 @@
 
 Raspberry Pi kernel driver for Onsemi AR0234, a 2.3 MP global shutter 1/2.6" CMOS sensor.
 
+- Color and mono
 - 2-lane and 4-lane MIPI CSI-2 (up to 900 Mbps/lane)
 - 8-bit and 10-bit RAW output
 - 1920×1200 @ 120 fps (full resolution)
@@ -16,7 +17,7 @@ Raspberry Pi kernel driver for Onsemi AR0234, a 2.3 MP global shutter 1/2.6" CMO
 - External trigger modes (pulsed, automatic, sync-sink)
 - Flash output with programmable lead/lag delay
 
-![Kurokesu camera modules connected to a Raspberry Pi 5](https://raw.githubusercontent.com/Kurokesu/ar0234-rpi-driver/main/docs/kurokesu-on-pi.jpg)
+![Kurokesu camera modules connected to a Raspberry Pi 5.](https://raw.githubusercontent.com/Kurokesu/ar0234-rpi-driver/main/docs/kurokesu-on-pi.jpg)
 
 *AR0234 camera modules are available at [kurokesu.com](https://www.kurokesu.com/item/234C-CSI)*
 
@@ -60,16 +61,16 @@ Make two changes:
 
 1. Find `camera_auto_detect` near the top and set it to `0`:
 
-```ini
-camera_auto_detect=0
-```
+   ```ini
+   camera_auto_detect=0
+   ```
 
 2. Add `dtoverlay=ar0234` under the `[all]` section at the bottom of the file:
 
-```ini
-[all]
-dtoverlay=ar0234
-```
+   ```ini
+   [all]
+   dtoverlay=ar0234
+   ```
 
 *If camera is connected to cam0 port, use `dtoverlay=ar0234,cam0` instead. See [cam0](#cam0).*
 
@@ -89,13 +90,13 @@ rpicam-hello --list-cameras
 
 Expected output (varies by link frequency and lane configuration):
 
-```
+```text
 Available cameras
 -----------------
 0 : ar0234 [1920x1200 10-bit GRBG] (/base/axi/pcie@1000120000/rp1/i2c@80000/ar0234@10)
     Modes: 'SGRBG10_CSI2P' : 960x600 [236.85 fps - (0, 0)/1920x1200 crop]
                              1280x720 [198.49 fps - (320, 240)/1280x720 crop]
-                             1920x1080 [133.58 fps - (60, 0)/1920x1080 crop]
+                             1920x1080 [133.58 fps - (0, 60)/1920x1080 crop]
                              1920x1200 [120.45 fps - (0, 0)/1920x1200 crop]
 ```
 
@@ -116,10 +117,13 @@ rpicam-still -o test.jpg
 `ar0234` overlay supports comma-separated options to override defaults:
 
 | option | description | default |
-|--------|-------------|----------|
+| --- | --- | --- |
 | [`cam0`](#cam0) | Use cam0 port instead of cam1 | cam1 |
 | [`4lane`](#4lane) | Use 4-lane MIPI CSI-2 (if wired) | 2 lanes |
 | [`link-frequency=<Hz>`](#link-frequency) | Set MIPI CSI-2 link frequency (Hz) | 450000000 |
+| `rotation=<deg>` | Sensor mounting rotation | 180 |
+| `orientation=<n>` | Camera orientation (0 front, 1 back, 2 external) | 2 |
+| `media-controller=0` | Use legacy unicam driver | on |
 | [`external-trigger`](#external-trigger) | Pulse/automatic trigger mode via TRIG pin | off |
 | [`sync-sink`](#sync-sink) | Multi-sensor sync mode (frame timing locked to TRIG pin) | off |
 | [`always-on`](#always-on) | Keep regulator powered (prevents runtime PM power-off) | off |
@@ -159,7 +163,7 @@ dtoverlay=ar0234,link-frequency=360000000
 #### Output formats
 
 | Link frequency | Data rate / lane | Lanes | Bit depth | Width | Height | Max FPS |
-|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- |
 | **960×600 (2×2 binned)** | | | | | | |
 | 360 MHz | 720 Mbps | 2 | 8 | 960 | 600 | 119 fps |
 | 450 MHz | 900 Mbps | 2 | 10 | 960 | 600 | 119 fps |
@@ -186,6 +190,7 @@ dtoverlay=ar0234,link-frequency=360000000
 
 > [!TIP]
 > Options can be combined. Example (cam0, 4-lane, 360 MHz):
+>
 > ```ini
 > dtoverlay=ar0234,cam0,4lane,link-frequency=360000000
 > ```
@@ -196,7 +201,7 @@ AR0234 supports two external trigger modes. Both use `TRIG` pin on camera module
 
 `TRIG` and `FLASH` signals are available on AUX connector:
 
-![ar0234-aux](https://raw.githubusercontent.com/Kurokesu/ar0234-rpi-driver/main/docs/ar0234-aux.png "ar0234-aux")
+![AR0234 module AUX connector pinout, FLASH, LINE-VALID, FRAME-VALID, TRIG and GND.](https://raw.githubusercontent.com/Kurokesu/ar0234-rpi-driver/main/docs/ar0234-aux.png)
 
 *Full module pinout and AUX connector part number are documented in [234x-CSI wiki page](https://wiki.kurokesu.com/books/mipi-csi2-camera-modules/page/234x-csi)*
 
@@ -231,7 +236,7 @@ Where `max_fps` is maximum framerate for your mode from [output formats](#output
 Maximum trigger frequency for pulsed mode:
 
 | Resolution | Lanes | Max trigger frequency |
-|---|---|---|
+| --- | --- | --- |
 | **1920×1200 (full resolution)** | 2 | 30 Hz |
 | | 4 | 60 Hz |
 | **960×600 (2×2 binned)** | 2 | 60 Hz |
@@ -256,6 +261,28 @@ echo 1 | sudo tee /sys/module/ar0234/parameters/trigger_mode
 
 > [!NOTE]
 > Module parameter is global: in a multi-camera setup it applies to all AR0234 sensors. To configure each sensor independently, use device tree overlay options instead. Device tree setting takes precedence over module parameter.
+
+#### libcamera timeout
+
+libcamera stops camera when no frame arrives within 1 s. If trigger starts later or pulses come further apart, raise timeout in a copy of pipeline configuration.
+
+On Pi 5 and CM5:
+
+```bash
+cp /usr/share/libcamera/pipeline/rpi/pisp/example.yaml timeout.yaml
+```
+
+On other models:
+
+```bash
+cp /usr/share/libcamera/pipeline/rpi/vc4/rpi_apps.yaml timeout.yaml
+```
+
+In the copy, delete `#` from `"camera_timeout_value_ms":` line and change its value to `60000` (60 s). Point libcamera to it before starting camera:
+
+```bash
+export LIBCAMERA_RPI_CONFIG_FILE=timeout.yaml
+```
 
 ### always-on
 
@@ -318,23 +345,37 @@ If driver was installed from apt archive previously, remove it first:
 sudo apt remove ar0234-rpi-dkms
 ```
 
-Run setup script:
+Run install script:
 
 ```bash
-sudo ./setup.sh
+sudo ./install.sh
 ```
 
 Camera stack, boot configuration and verification follow [Install](#install). Skip `ar0234-rpi-dkms` there, only `rpicam-apps` is needed. To build `libcamera` and `rpicam-apps` from source as well, see [libcamera/BUILDING.md](https://github.com/Kurokesu/libcamera/blob/kurokesu/BUILDING.md).
+
+Run uninstall script to remove driver:
+
+```bash
+sudo ./uninstall.sh
+```
+
+*`uninstall.sh` removes every `ar0234` version installed from source.*
+
+Remove `dtoverlay=ar0234` from `/boot/firmware/config.txt`, then reboot.
 
 ## Migrating from a source install
 
 One-time cleanup before first apt install.
 
-Remove `ar0234` driver modules installed by `setup.sh`:
+Remove `ar0234` driver installed from source:
 
 ```bash
-dkms status | grep ar0234 | cut -d, -f1 | sort -u | xargs -rI{} sudo dkms remove {} --all
+cd ~/ar0234-rpi-driver
+git pull
+sudo ./uninstall.sh
 ```
+
+*`uninstall.sh` ships with 1.0.0 and later.*
 
 Source-built `libcamera` and `rpicam-apps` install to `/usr/local` and shadow packaged binaries. Remove them:
 
@@ -347,7 +388,39 @@ sudo find /usr/local -depth \( -name '*libcamera*' -o -name '*rpicam*' -o -name 
 
 Cleanup complete. Continue with [install steps](#install).
 
-## Special thanks
+## FAQ
 
-- [6by9](https://github.com/6by9) for sharing modded [ar0234 driver](https://github.com/6by9/linux/tree/rpi-6.12.y-ar0234) and [libcamera](https://github.com/6by9/libcamera/tree/ar0234) code.
-- [Will Whang](https://github.com/will127534) for [imx585-v4l2-driver](https://github.com/will127534/imx585-v4l2-driver), used as basis for structuring this driver.
+### Why does rpicam-hello say "No cameras available!"?
+
+Check [Install](#install) steps first: `camera_auto_detect=0`, overlay line under `[all]` and `cam0` option matching the port in use. Then check kernel log:
+
+```bash
+dmesg | grep ar0234
+```
+
+`failed to read chip id` means sensor does not answer on I2C:
+
+```text
+ar0234 0-0010: Error reading reg 0x3000: -121
+ar0234 0-0010: error -EREMOTEIO: failed to read chip id
+ar0234 0-0010: probe with driver ar0234 failed with error -121
+```
+
+Check camera port and cable seating, with Pi powered off.
+
+`Could not create camera helper for ar0234` means stock `libcamera` is installed. Install Kurokesu camera stack as shown in [Install](#install).
+
+### Why does camera time out in trigger mode?
+
+With `external-trigger` or `sync-sink`, sensor outputs no frames until `TRIG` pin receives pulses. Without them libcamera reports:
+
+```text
+ERROR RPI pipeline_base.cpp:1398 Camera frontend has timed out!
+```
+
+Check `TRIG` wiring, see [trigger modes](#trigger-modes). If trigger starts later or pulses come more than 1 s apart, raise [libcamera timeout](#libcamera-timeout).
+
+## Credits
+
+- [Dave Stevenson](https://github.com/6by9) (Raspberry Pi) for sharing modded [ar0234 driver](https://github.com/6by9/linux/tree/rpi-6.12.y-ar0234) and [libcamera](https://github.com/6by9/libcamera/tree/ar0234) code
+- [Will Whang](https://github.com/will127534) for [imx585-v4l2-driver](https://github.com/will127534/imx585-v4l2-driver), used as basis for structuring this driver
